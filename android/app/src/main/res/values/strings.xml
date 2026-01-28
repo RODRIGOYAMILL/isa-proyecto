@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">ISA</string>
+    <string name="title_activity_main">ISA</string>
+    <string name="package_name">com.isa.app</string>
+    <string name="custom_url_scheme">com.isa.app</string>
+</resources>
