@@ -54,16 +54,40 @@ export async function findEmailForNit(nit) {
   return r.recordset?.[0]?.email ?? null;
 }
 
+function extractResendErrorMessage(err) {
+  // Intenta sacar el mensaje más útil posible (depende de la librería que uses dentro de resendVerification.service.js)
+  const base =
+    err?.message ||
+    err?.error?.message ||
+    err?.response?.data?.message ||
+    err?.response?.data?.error ||
+    err?.response?.statusText ||
+    'RESEND_ERROR';
+
+  // Si hay status code, lo agregamos
+  const status = err?.status || err?.response?.status;
+  if (status) return `${base} (status=${status})`;
+  return String(base);
+}
+
 export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
   const pool = await getPool();
 
   const email = await findEmailForNit(nit);
   if (!email) {
-    await logNitAttempt({ action: 'send', nit, email: null, success: false, errorMessage: 'NO_EMAIL_FOR_NIT', ip, userAgent });
+    await logNitAttempt({
+      action: 'send',
+      nit,
+      email: null,
+      success: false,
+      errorMessage: 'NO_EMAIL_FOR_NIT',
+      ip,
+      userAgent,
+    });
     return { ok: false, error: 'NO_EMAIL_FOR_NIT' };
   }
 
-  // If there's an active (not expired) pending/sent verification, block resending.
+  // Si hay un PIN vigente, bloquea reenvío.
   const active = await pool
     .request()
     .input('nit', sql.VarChar(20), nit)
@@ -81,7 +105,11 @@ export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
 
   if (active.recordset?.length) {
     const row = active.recordset[0];
-    const secondsRemaining = Math.max(0, Math.floor((new Date(row.expires_at).getTime() - Date.now()) / 1000));
+    const secondsRemaining = Math.max(
+      0,
+      Math.floor((new Date(row.expires_at).getTime() - Date.now()) / 1000)
+    );
+
     await logNitAttempt({
       action: 'send',
       nit,
@@ -93,13 +121,14 @@ export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
       userAgent,
       payload: { secondsRemaining },
     });
+
     return { ok: false, error: 'PIN_ALREADY_SENT', secondsRemaining, email };
   }
 
   const pin = generate6DigitPin();
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
-  // Insert new verification row
+  // Inserta verificación
   const inserted = await pool
     .request()
     .input('nit', sql.VarChar(20), nit)
@@ -118,7 +147,13 @@ export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
   try {
     const subject = 'Código de verificación';
     const html = `<p>Tu PIN de verificación es: <b>${pin}</b></p><p>Este código expira en ${ttlMinutes} minutos.</p>`;
-    const { resendMessageId } = await sendVerificationEmailViaResend({ email, code: pin, subject, html });
+
+    const { resendMessageId } = await sendVerificationEmailViaResend({
+      email,
+      code: pin,
+      subject,
+      html,
+    });
 
     await pool
       .request()
@@ -144,12 +179,18 @@ export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
 
     return { ok: true, email };
   } catch (err) {
-    const msg = err?.message || 'RESEND_ERROR';
+    // ✅ Log completo para ver el motivo real
+    console.error('RESEND_SEND_ERROR:', err);
+
+    const msg = extractResendErrorMessage(err);
+
+    // Marca como failed
     await pool
       .request()
       .input('id', sql.UniqueIdentifier, verificationId)
       .query(`UPDATE dbo.nit_email_verifications SET status = 'failed' WHERE id = @id`);
 
+    // Guarda el motivo real en la tabla de intentos
     await logNitAttempt({
       action: 'send',
       nit,
@@ -159,8 +200,14 @@ export async function sendPinForNit({ nit, ttlMinutes = 10, ip, userAgent }) {
       errorMessage: msg,
       ip,
       userAgent,
+      payload: {
+        // info extra útil para debug
+        resendStatus: err?.status || err?.response?.status || null,
+      },
     });
-    return { ok: false, error: 'SEND_FAILED' };
+
+    // Devuelve SEND_FAILED + detail (no rompe tu frontend actual)
+    return { ok: false, error: 'SEND_FAILED', detail: msg };
   }
 }
 
@@ -180,19 +227,51 @@ export async function validatePinForNit({ nit, pin, ip, userAgent }) {
     `);
 
   if (!r.recordset?.length) {
-    await logNitAttempt({ action: 'verify', nit, email: null, success: false, errorMessage: 'INVALID_PIN', ip, userAgent });
+    await logNitAttempt({
+      action: 'verify',
+      nit,
+      email: null,
+      success: false,
+      errorMessage: 'INVALID_PIN',
+      ip,
+      userAgent,
+    });
     return { success: false };
   }
 
   const row = r.recordset[0];
+
   if (row.verified_at) {
-    await logNitAttempt({ action: 'verify', nit, email: row.email, verificationId: row.id, success: false, errorMessage: 'ALREADY_VERIFIED', ip, userAgent });
+    await logNitAttempt({
+      action: 'verify',
+      nit,
+      email: row.email,
+      verificationId: row.id,
+      success: false,
+      errorMessage: 'ALREADY_VERIFIED',
+      ip,
+      userAgent,
+    });
     return { success: false };
   }
 
   if (new Date(row.expires_at).getTime() < Date.now()) {
-    await pool.request().input('id', sql.UniqueIdentifier, row.id).query(`UPDATE dbo.nit_email_verifications SET status = 'expired' WHERE id = @id`);
-    await logNitAttempt({ action: 'verify', nit, email: row.email, verificationId: row.id, success: false, errorMessage: 'EXPIRED', ip, userAgent });
+    await pool
+      .request()
+      .input('id', sql.UniqueIdentifier, row.id)
+      .query(`UPDATE dbo.nit_email_verifications SET status = 'expired' WHERE id = @id`);
+
+    await logNitAttempt({
+      action: 'verify',
+      nit,
+      email: row.email,
+      verificationId: row.id,
+      success: false,
+      errorMessage: 'EXPIRED',
+      ip,
+      userAgent,
+    });
+
     return { success: false };
   }
 
@@ -201,7 +280,16 @@ export async function validatePinForNit({ nit, pin, ip, userAgent }) {
     .input('id', sql.UniqueIdentifier, row.id)
     .query(`UPDATE dbo.nit_email_verifications SET status = 'verified', verified_at = SYSDATETIME() WHERE id = @id`);
 
-  await logNitAttempt({ action: 'verify', nit, email: row.email, verificationId: row.id, success: true, ip, userAgent });
+  await logNitAttempt({
+    action: 'verify',
+    nit,
+    email: row.email,
+    verificationId: row.id,
+    success: true,
+    ip,
+    userAgent,
+  });
+
   return { success: true };
 }
 
@@ -210,7 +298,7 @@ export async function logResendWebhook({ payload, ip, userAgent }) {
   const resendMessageId = payload?.data?.email_id || payload?.data?.id || payload?.id || null;
   const eventType = payload?.type || payload?.event || payload?.data?.type || null;
 
-  // Try to update status on the main table if we can link the message id.
+  // Intenta actualizar status si podemos vincular message id
   if (resendMessageId && eventType) {
     await pool
       .request()

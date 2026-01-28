@@ -1,7 +1,40 @@
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
+import { Capacitor } from '@capacitor/core';
+import { CapacitorHttp } from '@capacitor/core';
+
+const API_URL = import.meta.env.VITE_API_URL;
+
+if (!API_URL) {
+  throw new Error('Falta VITE_API_URL en el .env del frontend');
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
+  const url = `${API_URL}${path}`;
+  const method = (options.method || 'GET').toUpperCase();
+
+  // Body JSON si existe
+  const body = options.body ? JSON.parse(String(options.body)) : undefined;
+
+  // ✅ En Android/iOS usar HTTP nativo (evita Mixed Content)
+  if (Capacitor.isNativePlatform()) {
+    const resp = await CapacitorHttp.request({
+      url,
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers as any),
+      },
+      data: body,
+    });
+
+    // resp.data ya viene parseado
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(resp.data?.error || resp.data?.message || `HTTP ${resp.status}`);
+    }
+    return resp.data as T;
+  }
+
+  // 🌐 En navegador normal
+  const res = await fetch(url, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -19,12 +52,13 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
   }
+
   return data as T;
 }
 
 export const api = {
   sendPin: (nit: string) =>
-    request<{ success?: boolean; error?: string; secondsRemaining?: number; email?: string }>(
+    request<{ ok?: boolean; error?: string; secondsRemaining?: number; email?: string }>(
       '/api/auth/send-pin',
       { method: 'POST', body: JSON.stringify({ nit }) }
     ),
@@ -91,11 +125,13 @@ export const api = {
     if (params.limit) usp.set('limit', String(params.limit));
     return request<any[]>(`/api/chat-history?${usp.toString()}`);
   },
+
   chatSave: (payload: { nit: string; role: 'user' | 'assistant'; content: string; message_type?: string }) =>
     request<{ success: boolean }>(
       '/api/chat-history',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+
   chatClear: (nit: string) =>
     request<{ success: boolean }>(
       `/api/chat-history?nit=${encodeURIComponent(nit)}`,
